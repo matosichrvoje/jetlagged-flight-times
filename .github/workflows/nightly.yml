@@ -24,7 +24,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Restore published state
         run: |
@@ -35,17 +35,32 @@ jobs:
             git reset -q
           fi
 
-      - name: Pick the day
+      # Scheduled runs can start many hours late, so "yesterday" is not reliable.
+      # Instead catch up, in order, from the day after the last published one to yesterday.
+      - name: Pick the days
         id: day
         run: |
+          YESTERDAY=$(date -u -d yesterday +%F)
           DATE="${{ inputs.date }}"
-          [ -z "$DATE" ] && DATE=$(date -u -d yesterday +%F)
-          echo "date=$DATE" >> "$GITHUB_OUTPUT"
           if [ -n "${{ inputs.debug }}" ]; then
+            echo "date=${DATE:-$YESTERDAY}" >> "$GITHUB_OUTPUT"
             echo "skip=debug" >> "$GITHUB_OUTPUT"
-          elif [ -f site/meta.json ] && grep -q "\"updated\": \"$DATE\"" site/meta.json; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          if [ -n "$DATE" ]; then
+            DAYS="$DATE"
+          else
+            LAST=$(python3 -c 'import json; print(json.load(open("site/meta.json"))["updated"])' 2>/dev/null || true)
+            D=$([ -n "$LAST" ] && date -u -d "$LAST + 1 day" +%F || echo "$YESTERDAY")
+            DAYS=""
+            while [[ "$D" < "$YESTERDAY" || "$D" == "$YESTERDAY" ]]; do
+              DAYS="$DAYS $D"
+              D=$(date -u -d "$D + 1 day" +%F)
+            done
+          fi
+          echo "Days to process:${DAYS:- none}"
+          echo "days=$DAYS" >> "$GITHUB_OUTPUT"
+          [ -n "$DAYS" ] || echo "skip=true" >> "$GITHUB_OUTPUT"
 
       - name: Debug callsigns
         if: steps.day.outputs.skip == 'debug'
@@ -57,17 +72,26 @@ jobs:
           URLS=$(gh api "repos/adsblol/globe_history_${DATE:0:4}/releases/tags/$TAG" --jq '.assets[].browser_download_url' | sort)
           for u in $URLS; do curl -sfL --retry 5 "$u"; done | python3 pipeline/build.py --date "$DATE" --site site
 
-      - name: Process adsb.lol archive
+      - name: Process adsb.lol archives
+        id: process
         if: steps.day.outputs.skip == ''
         run: |
-          DATE=${{ steps.day.outputs.date }}
-          TAG="v${DATE//-/.}-planes-readsb-prod-0"
-          URLS=$(gh api "repos/adsblol/globe_history_${DATE:0:4}/releases/tags/$TAG" --jq '.assets[].browser_download_url' | sort)
-          [ -n "$URLS" ] || { echo "No archive for $DATE yet"; exit 1; }
-          for u in $URLS; do curl -sfL --retry 5 "$u"; done | python3 pipeline/build.py --date "$DATE" --site site
+          PROCESSED=0
+          for DATE in ${{ steps.day.outputs.days }}; do
+            TAG="v${DATE//-/.}-planes-readsb-prod-0"
+            # On a 404 gh prints the error JSON to stdout, so check for real URLs.
+            URLS=$(gh api "repos/adsblol/globe_history_${DATE:0:4}/releases/tags/$TAG" --jq '.assets[].browser_download_url' 2>/dev/null | sort) || true
+            if [[ "$URLS" != https://* ]]; then
+              echo "::notice::No adsb.lol archive for $DATE yet; the next run will pick it up"
+              break
+            fi
+            for u in $URLS; do curl -sfL --retry 5 "$u"; done | python3 pipeline/build.py --date "$DATE" --site site
+            PROCESSED=$((PROCESSED + 1))
+          done
+          echo "processed=$PROCESSED" >> "$GITHUB_OUTPUT"
 
       - name: Publish to GitHub Pages
-        if: steps.day.outputs.skip != 'debug'
+        if: steps.day.outputs.skip != 'debug' && steps.process.outputs.processed != '0'
         run: |
           cd site
           touch .nojekyll
@@ -75,5 +99,5 @@ jobs:
           cp ../privacy.html ./privacy.html
           git init -q -b gh-pages
           git add -A
-          git -c user.name="nightly" -c user.email="nightly@users.noreply.github.com" commit -qm "Flight times through ${{ steps.day.outputs.date }}"
+          git -c user.name="nightly" -c user.email="nightly@users.noreply.github.com" commit -qm "Flight times through $(python3 -c 'import json; print(json.load(open("meta.json"))["updated"])')"
           git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}" gh-pages
